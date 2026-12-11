@@ -19,6 +19,7 @@ createApp({
     const telemetry = ref([]);
     const quarantine = ref([]);
     const links = ref([]);
+    const rejectBoard = ref({ total: 0, rows: [], used_bytes: 0, budget_bytes: 0, over_budget: false, slots: 0, max_slots: 256 });
     const frames = ref([]);
     const batchNo = ref("");
     const hexBody = ref("");
@@ -44,6 +45,12 @@ createApp({
       return telemetry.value.filter((row) => row.bay_code === bay);
     });
     const visibleQuarantine = computed(() => quarantine.value);
+    const rejectBudgetText = computed(() => {
+      const used = rejectBoard.value.used_bytes || 0;
+      const budget = rejectBoard.value.budget_bytes || 0;
+      const kb = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}MiB` : `${Math.round(n / 1024)}KiB`);
+      return `${kb(used)} / ${kb(budget)} · 槽 ${rejectBoard.value.slots || 0}/${rejectBoard.value.max_slots || 256}`;
+    });
     const linkHint = computed(() => {
       const found = selectedBay.value;
       if (!found) return "未选间隔时，启动帧记到链路广播";
@@ -74,18 +81,20 @@ createApp({
     }
 
     async function refresh() {
-      const [yard, box, tel, quar, board] = await Promise.all([
+      const [yard, box, tel, quar, board, rejects] = await Promise.all([
         api("/api/stream/yard"),
         api("/api/stream/inbox"),
         api("/api/ledger/telemetry"),
         api("/api/ledger/quarantine"),
         api("/api/ledger/link-board"),
+        api("/api/ledger/reject-board"),
       ]);
       stations.value = yard.stations || [];
       inbox.value = box.rows || [];
       telemetry.value = tel.rows || [];
       quarantine.value = quar.rows || [];
       links.value = board.rows || [];
+      rejectBoard.value = rejects || rejectBoard.value;
     }
 
     async function enter() {
@@ -194,9 +203,9 @@ createApp({
     onBeforeUnmount(() => clearInterval(timer));
 
     return {
-      badge, pin, me, stations, inbox, telemetry, quarantine, links, frames,
+      badge, pin, me, stations, inbox, telemetry, quarantine, links, rejectBoard, frames,
       batchNo, hexBody, note, selected, clock, error, busy, signedIn,
-      visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
+      visibleTelemetry, visibleQuarantine, linkHint, selectedBay, rejectBudgetText,
       enter, logout, chooseBay, fillSample, preview, ingest, showRow,
     };
   },
@@ -221,6 +230,7 @@ createApp({
           <span class="pill">遥测 {{ telemetry.length }}</span>
           <span class="pill">隔离 {{ quarantine.length }}</span>
           <span class="pill">链路 {{ links.length }}</span>
+          <span class="pill" :class="{ 'pill-bad': rejectBoard.over_budget }">拒帧 {{ rejectBoard.total }}</span>
         </div>
         <button @click="logout">交班</button>
       </header>
@@ -259,8 +269,8 @@ createApp({
           <div class="decode">
             <div v-if="!frames.length" class="empty">预览或入册后，帧裁决显示在这里。</div>
             <article v-for="frame in frames" :key="frame.index" class="frame">
-              <div :class="frame.disposition === 'quarantine' ? 'bad' : (frame.disposition === 'link' ? 'linkish' : 'ok')">
-                #{{ frame.index }} {{ frame.kind }} · {{ frame.disposition === 'ledger' ? '入册' : (frame.disposition === 'link' ? '链路' : '隔离') }}
+              <div :class="frame.disposition === 'quarantine' ? 'bad' : (frame.disposition === 'drop' ? 'drop' : (frame.disposition === 'link' ? 'linkish' : 'ok'))">
+                #{{ frame.index }} {{ frame.kind }} · {{ frame.disposition === 'ledger' ? '入册' : (frame.disposition === 'link' ? '链路' : (frame.disposition === 'drop' ? '拒帧·无状态丢弃' : '隔离')) }}
               </div>
               <div>{{ frame.summary }}</div>
               <div class="muted" v-if="frame.type_name">{{ frame.type_name }} · {{ frame.cot_name }} · IOA {{ frame.ioa }}</div>
@@ -300,6 +310,21 @@ createApp({
             </tbody>
           </table>
           <div v-if="!visibleQuarantine.length" class="empty">隔离廊是空的。</div>
+          <h2>拒帧记账（未登记类型·无载荷）</h2>
+          <table>
+            <thead><tr><th>类型号</th><th>原因</th><th>次数</th></tr></thead>
+            <tbody>
+              <tr v-for="row in rejectBoard.rows" :key="row.reason_code + '-' + row.type_id">
+                <td>{{ row.type_id }}</td>
+                <td class="drop">{{ row.reason_code }}</td>
+                <td>{{ row.count }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="empty">未登记类型当场无状态丢弃，隔离廊不存原始字节</div>
+          <div :class="rejectBoard.over_budget ? 'bad' : 'muted'" style="padding:0 12px 10px">
+            记账预算 {{ rejectBudgetText }}<span v-if="rejectBoard.over_budget"> · 预算穿线</span>
+          </div>
         </div>
         <div class="dock-col">
           <h2>链路窗</h2>

@@ -88,6 +88,13 @@ CREATE TABLE IF NOT EXISTS type_catalog (
     direction TEXT NOT NULL,
     formal INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reject_counters (
+    reason_code TEXT NOT NULL,
+    type_id INTEGER NOT NULL,
+    rejects INTEGER NOT NULL,
+    last_type_name TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (reason_code, type_id)
+);
 CREATE INDEX IF NOT EXISTS idx_inbox_batch ON apdu_inbox(batch_no);
 CREATE INDEX IF NOT EXISTS idx_tel_bay ON telemetry_ledger(bay_code, common_addr);
 CREATE INDEX IF NOT EXISTS idx_quar_reason ON quarantine_lane(reason_code);
@@ -133,6 +140,7 @@ class SqliteStore:
             "quarantine_lane",
             "link_counters",
             "type_catalog",
+            "reject_counters",
         }
         if table not in allowed:
             raise ValueError("未知表")
@@ -231,6 +239,29 @@ class SqliteStore:
         rows = self.conn.execute(
             "SELECT * FROM quarantine_lane ORDER BY id DESC LIMIT ?",
             (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def bump_reject(self, reason_code: str, type_id: int, type_name: str = "") -> None:
+        """拒帧计数原子自增。不保存任何原始载荷，仅原因码+类型号+次数。"""
+        self.conn.execute(
+            """
+            INSERT INTO reject_counters (reason_code, type_id, rejects, last_type_name)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(reason_code, type_id) DO UPDATE SET
+                rejects = reject_counters.rejects + 1,
+                last_type_name = excluded.last_type_name
+            """,
+            (reason_code, int(type_id), type_name),
+        )
+
+    def list_reject_counters(self) -> list[dict]:
+        rows = self.conn.execute(
+            """
+            SELECT reason_code, type_id, rejects, last_type_name
+            FROM reject_counters
+            ORDER BY rejects DESC, type_id ASC
+            """
         ).fetchall()
         return [dict(row) for row in rows]
 

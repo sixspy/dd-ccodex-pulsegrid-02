@@ -1,6 +1,13 @@
-"""分阶段管道：入箱 → 校验 → 遥测册或隔离廊。链路帧只拨计数。"""
+"""分阶段管道：入箱 → 校验 → 遥测册或隔离廊。链路帧只拨计数。
+
+切口02（甲路径，已锁口径）：未登记ASDU类型在类型识别面当场无状态丢弃——
+不进遥测册、不进隔离廊、不触碰链路槽位，仅在入册事务里递增拒帧统计；
+原始字节只随本次响应回显，不做任何持久化。
+"""
 
 from __future__ import annotations
+
+from threading import RLock
 
 from pulsegrid.asdu.cot_book import cot_fits
 from pulsegrid.asdu.decode import AsduView, decode_asdu
@@ -10,6 +17,7 @@ from pulsegrid.link.apci import parse_apci
 from pulsegrid.link.seq_window import PeerSlot
 from pulsegrid.pipeline.hexbody import FrameSlice, HexSyntax, ca_hint, parse_hex, split_apdu
 from pulsegrid.pipeline.reasons import explain
+from pulsegrid.pipeline.reject_board import RejectBoard
 from pulsegrid.pipeline.verdict import FrameVerdict
 from pulsegrid.store.sqlite_store import SqliteStore
 from pulsegrid.yard.catalog import Point, YardBook, kind_accepts
@@ -31,74 +39,87 @@ def _blend_limit(point: Point, type_id: int, numeric: float | None, quality: str
 
 
 class Dispatcher:
-    def __init__(self, store: SqliteStore, yard: YardBook, catalog: TypeCatalog):
+    def __init__(self, store: SqliteStore, yard: YardBook, catalog: TypeCatalog, reject_budget: int = 8 * 1024 * 1024):
         self.store = store
         self.yard = yard
         self.catalog = catalog
+        # 切口02甲路径：拒帧记账板，槽位受类型字节域封顶，预算可观测
+        self.rejects = RejectBoard(reject_budget)
+        # 串行化预览/入册，杜绝双通道并发同帧重复落账
+        self._gate = RLock()
 
     def preview(self, hex_body: str, note: str, badge: str) -> dict:
-        slices = self._slices(hex_body)
-        slots = self._load_slots()
-        verdicts = self._walk(slices, slots, badge, note)
-        return {"frames": [item.to_dict() for item in verdicts]}
-
-    def ingest(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
-        slices = self._slices(hex_body)
-        with self.store.transaction():
+        with self._gate:
+            slices = self._slices(hex_body)
             slots = self._load_slots()
             verdicts = self._walk(slices, slots, badge, note)
-            inbox_id = self.store.insert_inbox(batch_no, hex_body.strip(), note, len(verdicts), badge)
-            ledger_rows = 0
-            quarantine_rows = 0
-            for item in verdicts:
-                if item.disposition == "ledger":
-                    for obj in item.objects:
-                        self.store.insert_telemetry(
+            return {"frames": [item.to_dict() for item in verdicts]}
+
+    def ingest(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
+        with self._gate:
+            slices = self._slices(hex_body)
+            with self.store.transaction():
+                slots = self._load_slots()
+                verdicts = self._walk(slices, slots, badge, note)
+                inbox_id = self.store.insert_inbox(batch_no, hex_body.strip(), note, len(verdicts), badge)
+                ledger_rows = 0
+                quarantine_rows = 0
+                dropped_rows = 0
+                for item in verdicts:
+                    if item.disposition == "ledger":
+                        for obj in item.objects:
+                            self.store.insert_telemetry(
+                                {
+                                    "inbox_id": inbox_id,
+                                    "batch_no": batch_no,
+                                    "frame_index": item.index,
+                                    "type_id": item.type_id,
+                                    "type_name": item.type_name,
+                                    "cot": item.cot,
+                                    "cot_name": item.cot_name,
+                                    "common_addr": item.common_addr,
+                                    "ioa": obj["ioa"],
+                                    "value_text": obj["value_text"],
+                                    "quality": obj["quality"],
+                                    "time_tag": obj["time_tag"],
+                                    "ns": item.ns if item.ns is not None else 0,
+                                    "nr": item.nr if item.nr is not None else 0,
+                                    "bay_code": obj.get("bay_code") or item.bay_code,
+                                }
+                            )
+                            ledger_rows += 1
+                    elif item.disposition == "quarantine":
+                        self.store.insert_quarantine(
                             {
                                 "inbox_id": inbox_id,
                                 "batch_no": batch_no,
                                 "frame_index": item.index,
+                                "reason_code": item.reason_code,
+                                "reason_text": item.reason_text,
+                                "hex_slice": item.hex_slice,
                                 "type_id": item.type_id,
-                                "type_name": item.type_name,
-                                "cot": item.cot,
-                                "cot_name": item.cot_name,
                                 "common_addr": item.common_addr,
-                                "ioa": obj["ioa"],
-                                "value_text": obj["value_text"],
-                                "quality": obj["quality"],
-                                "time_tag": obj["time_tag"],
-                                "ns": item.ns if item.ns is not None else 0,
-                                "nr": item.nr if item.nr is not None else 0,
-                                "bay_code": obj.get("bay_code") or item.bay_code,
+                                "ioa": item.ioa,
                             }
                         )
-                        ledger_rows += 1
-                elif item.disposition == "quarantine":
-                    self.store.insert_quarantine(
-                        {
-                            "inbox_id": inbox_id,
-                            "batch_no": batch_no,
-                            "frame_index": item.index,
-                            "reason_code": item.reason_code,
-                            "reason_text": item.reason_text,
-                            "hex_slice": item.hex_slice,
-                            "type_id": item.type_id,
-                            "common_addr": item.common_addr,
-                            "ioa": item.ioa,
-                        }
-                    )
-                    quarantine_rows += 1
-            for slot in slots.values():
-                if slot.dirty:
-                    self.store.save_link(slot.to_row())
-        return {
-            "inbox_id": inbox_id,
-            "batch_no": batch_no,
-            "frame_count": len(verdicts),
-            "ledger_rows": ledger_rows,
-            "quarantine_rows": quarantine_rows,
-            "frames": [item.to_dict() for item in verdicts],
-        }
+                        quarantine_rows += 1
+                    elif item.disposition == "drop":
+                        # 甲路径：无状态丢弃。只拨拒帧计数，绝不写载荷/诊断
+                        self.store.bump_reject(item.reason_code, item.type_id or 0, item.type_name)
+                        self.rejects.note(item.reason_code, item.type_id or 0, item.type_name)
+                        dropped_rows += 1
+                for slot in slots.values():
+                    if slot.dirty:
+                        self.store.save_link(slot.to_row())
+            return {
+                "inbox_id": inbox_id,
+                "batch_no": batch_no,
+                "frame_count": len(verdicts),
+                "ledger_rows": ledger_rows,
+                "quarantine_rows": quarantine_rows,
+                "dropped_rows": dropped_rows,
+                "frames": [item.to_dict() for item in verdicts],
+            }
 
     def _slices(self, hex_body: str) -> list[FrameSlice]:
         buf = parse_hex(hex_body)
@@ -187,6 +208,10 @@ class Dispatcher:
         if not apci.asdu:
             return self._bad(index, hx, "I", "ASDU_SHORT", "", ns=apci.ns, nr=apci.nr), None
         view = decode_asdu(apci.asdu, self.catalog)
+        if view.error_code == "TYPE_UNREG":
+            # 切口02甲路径：类型识别面当场无状态丢弃。不碰链路槽位/序列号窗口，
+            # 遥测册零增、隔离廊零行，仅在入册事务里拨拒帧计数；hex 只随本次响应回显。
+            return self._from_view(index, hx, view, "drop", "TYPE_UNREG", view.error_text, apci.ns, apci.nr), view.common_addr or None
         if view.error_code:
             return self._from_view(index, hx, view, "quarantine", view.error_code, view.error_text, apci.ns, apci.nr), view.common_addr or None
         if not cot_fits(view.direction, view.cot):

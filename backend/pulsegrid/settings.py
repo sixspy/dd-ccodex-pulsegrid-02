@@ -36,6 +36,7 @@ class Settings:
     hmac_secret: bytes
     token_ttl: int
     demo: bool
+    reject_budget: int
 
 
 def load_settings() -> Settings:
@@ -48,6 +49,11 @@ def load_settings() -> Settings:
         ttl = max(300, int(ttl_raw))
     except ValueError:
         ttl = 43200
+    budget_raw = os.environ.get("PULSEGRID_REJECT_BUDGET", str(8 * 1024 * 1024)).strip()
+    try:
+        reject_budget = max(1024, int(budget_raw))
+    except ValueError:
+        reject_budget = 8 * 1024 * 1024
     return Settings(
         root=ROOT,
         db_path=db_path,
@@ -55,4 +61,5 @@ def load_settings() -> Settings:
         hmac_secret=_read_secret(hmac_path, env_key),
         token_ttl=ttl,
         demo=_as_bool("PULSEGRID_DEMO", "1"),
+        reject_budget=reject_budget,
     )
